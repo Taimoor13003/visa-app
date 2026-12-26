@@ -20,7 +20,6 @@ import os
 import time
 from datetime import datetime
 
-import yaml
 from playwright.sync_api import sync_playwright
 
 import autologin
@@ -49,7 +48,7 @@ def main() -> None:
     if args.cdp_port:
         os.environ["BROWSER_CDP_URL"] = f"http://127.0.0.1:{args.cdp_port}"
     words = args.route.lower().split()  # words that together pick one route, e.g. "vfs pakistan"
-    routes = [m for m in yaml.safe_load((monitor.ROOT / "config.yaml").read_text(encoding="utf-8"))["monitors"]
+    routes = [m for m in monitor.load_config(monitor.config_path())["monitors"]
               if all(w in m["name"].lower() for w in words)]
     if len(routes) != 1:
         raise SystemExit(f"{args.route!r} matches {len(routes)} routes")

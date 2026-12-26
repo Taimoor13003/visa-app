@@ -54,6 +54,11 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute
 .slot.warn{background:var(--warn-soft);border-color:transparent}.slot.warn .val{color:var(--warn);font-size:15px}
 .row{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
 .row b{color:var(--ink);font-weight:600}
+.places{display:flex;flex-direction:column;gap:4px;font-size:13px}
+.places div{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line);padding:3px 0}
+.places b{font-weight:600}.places .available{color:var(--ok)}.places .none{color:var(--muted);font-weight:500}
+.places .unknown,.places .off{color:var(--warn)}
+.headrow{display:flex;align-items:center;gap:8px}.headrow h2{margin-right:auto}
 .btns{display:flex;gap:8px}
 button{font:inherit;font-weight:600;font-size:13px;border-radius:8px;padding:7px 14px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
 button.primary{background:var(--brand);border-color:var(--brand);color:#fff}
@@ -94,7 +99,8 @@ a{color:var(--brand)}
     <div class="stat"><span>Last check</span><b id="st-last" style="font-size:18px">—</b></div>
   </section>
 
-  <h2>Monitoring routes</h2>
+  <div class="headrow"><h2>Monitoring routes</h2>
+    <button onclick="all_('start')">Start all</button><button class="danger" onclick="all_('stop')">Stop all</button></div>
   <section class="routes" id="routes"></section>
 
   <section class="grid2">
@@ -130,12 +136,20 @@ function slotBox(r){
   return `<div class="slot warn"><div class="lbl">Status</div><div class="val">Page not recognised — needs review</div></div>`;
 }
 
+const PLACE = {none:"No slots",unknown:"Not readable",login_required:"Login needed",blocked:"Blocked"};
+function places(r){
+  if(!r.places.length) return "";
+  return `<div class="places">${r.places.map(p=>`<div><span>${esc(p.label)}</span><b class="${p.off?"off":esc(p.result||"none")}">${
+    p.off?"Left out: not readable":p.result==="available"?esc(p.earliest):p.result?esc(PLACE[p.result]||p.result):"—"}</b></div>`).join("")}</div>`;
+}
 function card(r){
   const on = r.status !== "stopped";
   return `<div class="card ${r.result==="available"?"found":""}">
     <div class="top"><div><div class="name">${esc(r.name)}</div><div class="meta">${esc(r.provider)} · ${esc(r.category)}</div></div>
       <span class="pill s-${r.status}"><i></i>${LABEL[r.status]||r.status}</span></div>
     ${slotBox(r)}
+    ${places(r)}
+    ${r.halted?`<div class="note">Stopped by itself: ${esc(r.halted)}</div>`:""}
     ${r.status==="waiting_login"&&!r.auto_login?`<div class="note">Signing in with the login from .env. If the portal shows a CAPTCHA or asks for an OTP, complete it in the Chrome window — monitoring starts by itself once you're in.</div>`:""}
     ${r.auto_login?`<div class="auto">Automatic login is on: each run signs in with the login from .env and the emailed code, then reads the slot.${r.active_hours?` Runs only between ${esc(r.active_hours.replace('-',' and '))}.`:""}</div>`:""}
     <div class="row"><span>Last check <b>${esc(r.last_check||"—")}</b></span><span>Next check in <b class="cd" data-id="${r.id}">—</b></span>
@@ -155,10 +169,14 @@ setInterval(tickCountdowns, 500);
 
 async function act(id, action){ await fetch(`/api/routes/${id}/${action}`, {method:"POST"}); refresh(); }
 
+async function all_(action){ await fetch(`/api/all/${action}`, {method:"POST"}); refresh(); }
+
 async function refresh(){
   try{
     const d = await (await fetch("/api/state")).json();
-    $("#livedot").classList.remove("off"); $("#livetxt").textContent = "Connected";
+    $("#livedot").classList.remove("off"); 
+    const need = [...new Set(d.routes.map(r=>r.country).filter(Boolean))].join(", ");
+    $("#livetxt").textContent = d.location ? `Connected · this machine is in ${d.location}${need && need!==d.location ? ` (routes need ${need})` : ""}` : "Connected";
     d.routes.forEach(r => { nextAt[r.id] = r.next_in==null ? null : Date.now() + r.next_in*1000; });
     const rh = d.routes.map(card).join(""); if (rh !== lastRoutesHtml) { $("#routes").innerHTML = rh; lastRoutesHtml = rh; }
     tickCountdowns();

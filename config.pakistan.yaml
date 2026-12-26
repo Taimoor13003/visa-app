@@ -1,0 +1,38 @@
+# VFS Pakistan: the nine portals of the client's list, for the machine in Pakistan (server or PC).
+# Use it with VISA_CONFIG=config.pakistan.yaml in .env. Setup: SERVER_SETUP.md.
+#
+# Each portal needs its own VFS registration. Its login goes into .env under the route's `credentials`
+# name, e.g. VFS_PAK_NLD_EMAIL and VFS_PAK_NLD_PASSWORD. A route without a login is not started.
+#
+# The names below are what the script picks in the three dropdowns of the booking form: a unique part
+# of the text, or the option's exact code. Only the Netherlands texts were seen on the live page
+# (19-11-2026: "Netherlands Karachi", "Schengen Visa", "Tourism"). FOR THE OTHER EIGHT THEY ARE GUESSES.
+# Once a portal has a login, list its real options and correct them here:
+#   python list_options.py "austria"
+
+login_gap_minutes: 10            # logins on this machine are at least this far apart (one shared connection)
+
+defaults:
+  provider: vfs
+  country: PK                    # no login unless this machine is seen in Pakistan
+  auto_login: true               # signs in by itself and reads the emailed code (autologin.py)
+  category: "Schengen – Tourism"
+  interval_minutes: 180          # one login every 3 hours per portal ...
+  checks_per_login: 2            # ... with two looks at every city on each login
+  recheck_minutes: 15
+  active_hours: "07:00-23:00"    # this machine's clock: set it to Pakistan time
+  inpage:
+    centres: ["Islamabad", "Karachi", "Lahore"]
+    category: "Schengen Visa"
+    subcategory: "Tourism"
+
+monitors:
+  - {name: "VFS – Pakistan → Netherlands", portal: pak/en/nld, credentials: VFS_PAK_NLD}
+  - {name: "VFS – Pakistan → Austria",     portal: pak/en/aut, credentials: VFS_PAK_AUT}
+  - {name: "VFS – Pakistan → Belgium",     portal: pak/en/bel, credentials: VFS_PAK_BEL}
+  - {name: "VFS – Pakistan → Denmark",     portal: pak/en/dnk, credentials: VFS_PAK_DNK}
+  - {name: "VFS – Pakistan → Hungary",     portal: pak/en/hun, credentials: VFS_PAK_HUN}
+  - {name: "VFS – Pakistan → Portugal",    portal: pak/en/prt, credentials: VFS_PAK_PRT}
+  - {name: "VFS – Pakistan → Sweden",      portal: pak/en/swe, credentials: VFS_PAK_SWE}
+  - {name: "VFS – Pakistan → Switzerland", portal: pak/en/che, credentials: VFS_PAK_CHE}
+  - {name: "VFS – Pakistan → Norway",      portal: pak/en/nor, credentials: VFS_PAK_NOR}

@@ -18,6 +18,7 @@
 
 monitors:
   - name: "VFS – Pakistan → Netherlands – Islamabad"
+    enabled: false                     # hidden for the demo from Indonesia: this portal does not open from here
     provider: vfs
     profile: vfs                       # browser profile folder (keeps the login session)
     credentials: VFS                   # reads VFS_EMAIL / VFS_PASSWORD from .env
@@ -55,7 +56,7 @@ monitors:
     interval_minutes: 120              # one login and one code mail every 2 hours: 12 a day
     checks_per_login: 2                # look at the slot twice on each login (the portal ends a login after 30 min)
     recheck_minutes: 20                # the second look, counted from the login
-    active_hours: "07:00-23:00"        # no login outside these hours (this computer's clock); remove to run all night
+    # active_hours: "07:00-23:00"      # switched off for the late demo on 2026-12-17; put back to keep nights quiet
     report_every_check: true           # mail the result of every check, slot or no slot (ALERT_EMAILS in .env)
     inpage:                            # codes read from the live page on 2026-11-19
       centre: "CGK"                    # Netherlands Jakarta (Surabaya = SUB, Bali = BZI)
@@ -71,7 +72,7 @@ monitors:
     start_url: "https://indonesia.blsspainglobal.com/Global/bls/visatypeverification"   # the menu's "Book New Appointment"
     booking_url: "https://indonesia.blsspainglobal.com/Global/account/login"
     interval_minutes: 30
-    active_hours: "07:00-23:00"
+    # active_hours: "07:00-23:00"      # off for the late demo on 2026-12-17
     report_every_check: true
     # Seen with a real account on 2026-11-23:
     #   1. "Book New Appointment" opens a picture CAPTCHA first (a person does it), then Submit
@@ -84,20 +85,42 @@ monitors:
       - expect: "Appointment Category"                                 # the booking form has arrived
       - wait: 2
       - click_if: "Accept"                                             # "Attention: details must match your passport" notice over the form
-      - select: {label: "Appointment Category", option: "Normal"}      # or Premium
-      - select: {label: "Location", option: "JAKARTA"}
-      - click_if: "Ok"                                                 # "Visa Submission Address" notice
-      - select: {label: "Visa Type", option: "Schengen Visa"}          # or "National Visa/ Long Term Visa"
-      - click_if: "Ok"
-      - select: {label: "Visa Sub Type", option: "Tourist Visa"}
-      - click_if: "Ok"
-      - click: "Submit"                                                # "Appointment For" stays on Individual
-      - expect: "Appointment Date"                                     # the Appointment Details page has arrived
+      # A person picks the four fields and presses Submit: the form times every dropdown and BLS answers a
+      # scripted fill with its bot-check page. The script waits for the answer and presses the notices' "Ok".
+      - wait_person:
+          seconds: 900                                                 # 15 minutes for the person
+          until_url: "/blsappointment/manageappointment"               # the Appointment Details page
+          or_text: ["No Appointments Available"]                       # the portal's "no slots" notice on the form
+          click_if: ["Ok"]
+      # The scripted fill, kept for reference only (BLS flagged it on 2026-11-23):
+      # - select: {label: "Appointment Category", option: "Normal"}      # or Premium
+      # - select: {label: "Location", option: "JAKARTA"}
+      # - click_if: "Ok"                                                 # "Visa Submission Address" notice
+      # - select: {label: "Visa Type", option: "Schengen Visa"}          # or "National Visa/ Long Term Visa"
+      # - click_if: "Ok"
+      # - select: {label: "Visa Sub Type", option: "Tourist Visa"}
+      # - click_if: "Ok"
+      # - click: "Submit"                                                # "Appointment For" stays on Individual
+      # - expect: "Appointment Date"                                     # the Appointment Details page has arrived
     extract:
       dates: null
       times: null
 
+  # The same portal, read without any automation on the form: a person logs in, passes both CAPTCHAs and
+  # submits the booking form by hand in the attached Chrome (BROWSER_CDP_URL); Start then reads the day
+  # list from that open tab once. Nothing is typed, clicked or reloaded, so the portal's bot check has
+  # nothing to react to. Each read needs a fresh pass by the person (a reload goes back to the CAPTCHA).
+  - name: "BLS – Indonesia → Spain – Jakarta (read my open tab)"
+    provider: bls
+    category: "Tourist"
+    login_url: "https://indonesia.blsspainglobal.com/Global/account/login"
+    start_url: "https://indonesia.blsspainglobal.com/Global/bls/visatypeverification"
+    booking_url: "https://indonesia.blsspainglobal.com/Global/account/login"
+    read_open_tab: "/blsappointment/manageappointment"     # part of the Appointment Details address
+    interval_minutes: 30
+
   - name: "BLS – Pakistan → Spain – Islamabad"
+    enabled: false                     # hidden for the demo from Indonesia: this portal does not open from here
     provider: bls
     profile: bls
     credentials: BLS                   # reads BLS_EMAIL / BLS_PASSWORD from .env

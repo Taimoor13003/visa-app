@@ -16,7 +16,6 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-import yaml
 from playwright.sync_api import Error as PWError, sync_playwright
 
 import monitor
@@ -54,7 +53,7 @@ def main() -> None:
     ap.add_argument("--every", type=int, default=10, help="seconds between looks (default 10)")
     ap.add_argument("--max-hours", type=float, default=24)
     args = ap.parse_args()
-    routes = [m for m in yaml.safe_load((monitor.ROOT / "config.yaml").read_text(encoding="utf-8"))["monitors"]
+    routes = [m for m in monitor.load_config(monitor.config_path())["monitors"]
               if args.route.lower() in m["name"].lower()]
     if len(routes) != 1:
         raise SystemExit(f"{args.route!r} matches {len(routes)} routes")

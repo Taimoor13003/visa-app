@@ -64,6 +64,14 @@ def route_action(idx: int, action: str):
     return jsonify(ok=True)
 
 
+@app.post("/api/all/<action>")
+def all_routes(action: str):
+    if action not in {"start", "stop"}:
+        abort(404)
+    engine.command_all(action)
+    return jsonify(ok=True)
+
+
 @app.get("/screenshots/<path:name>")
 def screenshots(name: str):
     return send_from_directory(ROOT / "screenshots", name)

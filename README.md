@@ -101,6 +101,16 @@ Run it on a machine in Pakistan (or UAE for the UAE routes): the client's office
 server hosted in Pakistan. Keep the machine awake and the Chrome window open; set
 `TELEGRAM_OPERATOR_CHAT_IDS` so staff get "Login needed" when a session expires.
 
+## VFS Pakistan: nine portals on one machine
+`config.pakistan.yaml` holds the nine VFS Pakistan portals; set `VISA_CONFIG=config.pakistan.yaml` in `.env`.
+Setup on a cloud server or an office PC in Pakistan: [SERVER_SETUP.md](SERVER_SETUP.md).
+
+- One login reads every city in `inpage.centres`. Each city has its own result, history rows and alerts.
+- `country: PK` means nothing is opened unless the machine is seen in Pakistan (`python location.py`).
+- `login_gap_minutes` keeps the logins of one country apart; a block on one route stops that whole country.
+- `python list_options.py "austria"` lists a portal's real centres and visa types for the config.
+- `python tests/test_vfs_multi.py` runs the whole flow against a local stand-in portal.
+
 ## VFS: attach to your own Chrome
 
 VFS shows its login form only to a normally started browser, and keeps the login inside one tab
@@ -187,3 +197,17 @@ failed login. The first sighting of a slot is told once, by the confirmed slot a
 ```bash
 python monitor.py
 ```
+
+## BLS: read the page a person opened
+
+BLS asks for a picture CAPTCHA at sign-in and again before the booking form, and on 2026-11-23 it answered the
+script's form submit with its bot-check page. The card **"BLS – Indonesia → Spain – Jakarta (read my open tab)"**
+(`read_open_tab` in `config.yaml`) avoids both:
+
+1. In the Chrome started for the monitor (section "VFS: attach to your own Chrome") a person logs in to BLS,
+   passes both CAPTCHAs and submits the booking form, until the **Appointment Details** page with the calendar shows.
+2. Press **Start** on that card. It reads the open days from that tab, confirms after 60 s, alerts, and stops.
+
+It types nothing, clicks nothing and reloads nothing. The page cannot be refreshed without a new CAPTCHA, so every
+read needs a fresh pass by the person. The other BLS Indonesia card lets the script type the login and fill the
+form (the person only does the CAPTCHAs); BLS may answer that one with its bot-check page.

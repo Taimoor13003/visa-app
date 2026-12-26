@@ -26,6 +26,7 @@ import yaml
 from dotenv import dotenv_values, load_dotenv
 from playwright.sync_api import BrowserContext, Error as PWError, Page, TimeoutError as PWTimeout, sync_playwright
 
+import location
 import notify
 import store
 from scrapers import SITES
@@ -264,6 +265,19 @@ def captcha_state(page: Page) -> str:
     return "pending" if page.locator(CAPTCHA_WIDGET_SEL).count() else "none"
 
 
+def open_captcha(page: Page) -> bool:
+    """Press the portal's Verify button, which only opens its picture CAPTCHA for the person to do.
+    True if it was pressed. The pictures themselves are always done by a person."""
+    try:
+        btn = page.locator(VERIFY_SEL).locator("visible=true")
+        if btn.count():
+            btn.first.click(timeout=5000)
+            return True
+    except PWError:
+        pass
+    return False
+
+
 def submit_login(page: Page) -> None:
     btn = page.get_by_role("button", name=SUBMIT_RE)
     if btn.count():
@@ -391,15 +405,25 @@ def kendo_select(page: Page, label: str, option: str) -> bool:
             continue
         if label.lower() not in page.locator(f"[id='{label_id}']").inner_text().lower():
             continue
-        box.click()
+        # Live on 2026-12-17 every pick "worked" yet the form still showed --Select-- in all four fields and
+        # Submit went nowhere. So a pick only counts once the field itself shows the option; the list is
+        # given time to finish opening, and one more try is made before saying what the field shows.
         items = page.locator(f"[id='{list_id}'] li.k-item")
-        match = items.filter(has_text=option).first
-        try:
-            match.click(timeout=6000)
-        except PWError:
-            seen = [t.strip() for t in items.all_inner_texts()]
-            raise RuntimeError(f"dropdown {label!r} has no option {option!r}; it offers: {seen}") from None
-        return True
+        shown = ""
+        for _ in range(2):
+            box.click()
+            try:
+                page.locator(f"[id='{list_id}']").wait_for(state="visible", timeout=6000)
+                page.wait_for_timeout(700)  # the list slides open; a click before it settles is lost
+                items.filter(has_text=option).first.click(timeout=6000)
+            except PWError:
+                seen = [t.strip() for t in items.all_inner_texts()]
+                raise RuntimeError(f"dropdown {label!r} has no option {option!r}; it offers: {seen}") from None
+            page.wait_for_timeout(700)
+            shown = " ".join(box.inner_text().split())
+            if option.lower() in shown.lower():
+                return True
+        raise RuntimeError(f"dropdown {label!r} still shows {shown!r} after picking {option!r} twice")
     return False
 
 
@@ -445,6 +469,7 @@ def run_steps(page: Page, steps: list[dict]) -> None:
             # Only "done" counts. While the page reloads (a wrong pick resets it) the field is briefly
             # absent, which is not a pass: on 2026-11-23 the script went on from exactly that moment.
             if captcha_state(page) != "done":
+                open_captcha(page)  # "Verify Selection" shows the pictures; the person picks them
                 print(f">>> complete the CAPTCHA in the browser window (waiting up to {step['wait_captcha']} s)", flush=True)
                 for _ in range(int(step["wait_captcha"])):
                     try:
@@ -455,6 +480,32 @@ def run_steps(page: Page, steps: list[dict]) -> None:
                     page.wait_for_timeout(1000)
                 else:
                     raise PWTimeout(f"the CAPTCHA was not completed within {step['wait_captcha']} s")
+        elif "wait_person" in step:
+            # BLS booking form: the page times how each dropdown is opened, picked and closed (rspData) and
+            # posts that with Submit; the server answers bot=true when it does not look like a person
+            # (read from the page's own script on 2026-12-17). So a person picks the four fields and presses
+            # Submit, and the script only waits for what comes back: the Appointment Details page, the
+            # "No Appointments Available" notice, or the portal's block page. It presses the address
+            # notices' "Ok" for the person, nothing else.
+            w = step["wait_person"]
+            print(f">>> fill the form and press Submit in the browser window (waiting up to {w.get('seconds', 300)} s)", flush=True)
+            for _ in range(int(w.get("seconds", 300))):
+                try:
+                    if block_reason(page):
+                        break
+                    if w.get("until_url") and w["until_url"].lower() in page.url.lower():
+                        break
+                    if any(page.get_by_text(t).locator("visible=true").count() for t in w.get("or_text", [])):
+                        break
+                    for name in w.get("click_if", []):
+                        ok = page.get_by_role("button", name=name, exact=True).locator("visible=true")
+                        if ok.count():
+                            ok.first.click(timeout=3000)
+                except PWError:  # the page is navigating
+                    pass
+                page.wait_for_timeout(1000)
+            else:
+                raise PWTimeout(f"nobody submitted the form within {w.get('seconds', 300)} s")
         elif "expect" in step:
             # Wait for a text that proves the next page arrived; if it does not, say what the page shows instead.
             try:
@@ -482,10 +533,47 @@ def screenshot(page: Page, mon: dict) -> Path:
     return path
 
 
+def find_open_tab(ctx: BrowserContext, mon: dict) -> Page | None:
+    """The tab a person brought to the page named by the route's read_open_tab (part of its address)."""
+    part = str(mon["read_open_tab"]).lower()
+    return next((p for p in reversed(ctx.pages) if part in p.url.lower()), None)
+
+
+def check_open_tab(page: Page, mon: dict) -> tuple[SlotResult, Path | None]:
+    """BLS: read the day list from the Appointment Details page a person opened in the attached Chrome.
+    Loads nothing, clicks nothing, types nothing: a reload would send the tab back to the CAPTCHA."""
+    try:
+        why = block_reason(page)
+        if why:
+            return SlotResult(BLOCKED, detail=why), screenshot(page, mon)
+        if str(mon["read_open_tab"]).lower() not in page.url.lower():
+            return SlotResult(UNKNOWN, detail=f"error: the tab has left the Appointment Details page (now {page.url[:80]})"), None
+        site = SITES[mon["provider"]]
+        listed = site.from_date_list(page.evaluate(site.DATE_LIST_JS))
+        if listed is None:
+            return SlotResult(UNKNOWN, detail="error: the page has no day list yet; is it fully loaded?"), screenshot(page, mon)
+        return listed, screenshot(page, mon)
+    except Exception as e:  # noqa: BLE001
+        return SlotResult(UNKNOWN, detail=f"error: {str(e).splitlines()[0]}"), None
+
+
 def check(page: Page, mon: dict) -> tuple[SlotResult, Path | None]:
+    if mon.get("read_open_tab"):
+        return check_open_tab(page, mon)
     if mon.get("inpage"):
         return check_inpage(page, mon)
     try:
+        # A person may have submitted the form after the wait ran out (seen live 2026-12-17): if the window
+        # already shows the answer, read it as it is. Loading the start page would throw it away for a CAPTCHA.
+        w = next((s["wait_person"] for s in mon.get("steps", []) if "wait_person" in s), None)
+        if w and not block_reason(page) and (
+                (w.get("until_url") and w["until_url"].lower() in page.url.lower())
+                or any(page.get_by_text(t).locator("visible=true").count() for t in w.get("or_text", []))):
+            site = SITES[mon["provider"]]
+            listed = site.from_date_list(page.evaluate(site.DATE_LIST_JS))
+            if listed is not None:
+                return listed, screenshot(page, mon)
+            return site.parse_page(page.inner_text("body")), screenshot(page, mon)
         if not goto(page, mon["start_url"]):
             return SlotResult(UNKNOWN, detail=f"timeout: portal did not load in {NAV_TIMEOUT_MS // 1000}s"), None
         page.wait_for_timeout(4000)
@@ -552,6 +640,7 @@ SUBCAT_SEL = "mat-select[formcontrolname=visaCategoryCode]"
 CATEGORY_SEL = "mat-select:not([formcontrolname=centerCode]):not([formcontrolname=visaCategoryCode])"
 LOADER_SEL = ".ngx-overlay"
 RESULT_SEL = "div.alert"
+SLOT_ANSWER = "checkisslotavailable"   # the portal's own request behind the slot message
 
 
 def cdp_url() -> str:
@@ -649,9 +738,10 @@ def _find_option(page: Page, want: str):
     return page.locator("mat-option").nth(hit[0])
 
 
-def _pick(page: Page, select_sel: str, want: str, fresh: bool = False) -> None:
+def _pick(page: Page, select_sel: str, want: str, fresh: bool = False, on_choose=lambda: None) -> None:
     """Choose `want` in a dropdown. `fresh`: if it is already chosen, move to another option first,
-    because re-choosing the current option makes the portal do nothing."""
+    because re-choosing the current option makes the portal do nothing.
+    `on_choose` is called right before `want` itself is clicked (not when it was already chosen)."""
     _open_panel(page, select_sel)
     opt = _find_option(page, want)
     if opt.get_attribute("aria-selected") == "true":
@@ -666,13 +756,34 @@ def _pick(page: Page, select_sel: str, want: str, fresh: bool = False) -> None:
         _settle(page)
         _open_panel(page, select_sel)
         opt = _find_option(page, want)
+    on_choose()
     opt.click()
     _settle(page)
+
+
+# Panels that the person's own browser extensions draw over the page. Seen live on 2026-12-17: a password
+# manager's "save this login?" frame (iframe.abineContentFrame) appeared after sign-in, top right, exactly over
+# "Start New Booking", and the click waited 30 s for nothing. They are not part of the portal.
+EXTENSION_PANELS = "div.abineNotificationPanel, iframe.abineContentFrame"   # the frame sits in the panel
+
+
+def clear_extension_panels(page: Page) -> None:
+    try:
+        page.evaluate("sel => document.querySelectorAll(sel).forEach(e => e.remove())", EXTENSION_PANELS)
+    except PWError:
+        pass
 
 
 def check_inpage(page: Page, mon: dict, repick: bool = True) -> tuple[SlotResult, Path | None]:
     """One slot check inside the open booking form. No navigation, no reload, no Continue."""
     cfg = mon["inpage"]
+    chosen, answers = [], []       # was the centre really clicked / slot answers that came in after that click
+
+    def on_response(resp) -> None:
+        if SLOT_ANSWER in resp.url.lower() and resp.request.method != "OPTIONS":
+            answers.append(resp.status)
+
+    page.on("response", on_response)
     try:
         why = block_reason(page)
         if why:
@@ -688,24 +799,35 @@ def check_inpage(page: Page, mon: dict, repick: bool = True) -> tuple[SlotResult
                 pass
             if not start.count():
                 return SlotResult(UNKNOWN, detail=f"error: not on the booking form and no way to it (on {page.url})"), None
+            clear_extension_panels(page)
             start.first.click()
             page.wait_for_url(f"**/*{marker}*", timeout=30_000)
             _settle(page)
+        clear_extension_panels(page)
         if repick:
-            _pick(page, CENTRE_SEL, str(cfg["centre"]), fresh=True)
+            _pick(page, CENTRE_SEL, str(cfg["centre"]), fresh=True,
+                  on_choose=lambda: (chosen.append(1), answers.clear()))
             if cfg.get("category"):
                 _pick(page, CATEGORY_SEL, str(cfg["category"]))
             if cfg.get("subcategory"):
                 _pick(page, SUBCAT_SEL, str(cfg["subcategory"]))
+            for _ in range(80):  # up to 20 s for the portal's own answer about this centre
+                if answers or not chosen or not cfg.get("fresh_only"):
+                    break
+                page.wait_for_timeout(250)
             try:
                 page.locator(RESULT_SEL).first.wait_for(state="visible", timeout=20_000)
             except PWError:
                 pass
+            _settle(page)
         why = block_reason(page)
         if why:
             return SlotResult(BLOCKED, detail=why), None
         if is_login_page(page):
             return SlotResult(LOGIN_REQUIRED), None
+        if repick and chosen and cfg.get("fresh_only") and not answers:
+            # Several centres share one page: without a new answer the message on it may be the previous centre's.
+            return SlotResult(UNKNOWN, detail=f"timeout: no new slot answer for {cfg['centre']!r}"), None
         alerts = [t.strip() for t in page.locator(RESULT_SEL).locator("visible=true").all_inner_texts() if t.strip()]
         text = "\n".join(alerts) or page.inner_text("body")
         result = SITES[mon["provider"]].parse_page(text)
@@ -719,11 +841,88 @@ def check_inpage(page: Page, mon: dict, repick: bool = True) -> tuple[SlotResult
             page.keyboard.press("Escape")  # never leave a dropdown hanging open in the person's tab
         except Exception:  # noqa: BLE001
             pass
-        kind = "timeout" if isinstance(e, PWTimeout) else "error"
+        # "setting": a name in the config is not on the page. The login is fine; logging in again would not help.
+        kind = "timeout" if isinstance(e, PWTimeout) else "setting" if isinstance(e, LookupError) else "error"
         return SlotResult(UNKNOWN, detail=f"{kind}: {str(e).splitlines()[0]} (on {page.url})"), None
+    finally:
+        page.remove_listener("response", on_response)
+
+
+# ---------------------------------------------------------------- routes and places
+def load_config(path: Path | str) -> dict:
+    """The config file with its shortcuts filled in: `defaults:` apply to every route, and
+    `portal: pak/en/aut` stands for the three VFS addresses of that portal."""
+    cfg = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    base = cfg.get("defaults") or {}
+    routes = []
+    for m in cfg["monitors"]:
+        r = {**base, **m}
+        if base.get("inpage") or m.get("inpage"):
+            r["inpage"] = {**(base.get("inpage") or {}), **(m.get("inpage") or {})}
+        if r.get("portal"):
+            url = f"https://visa.vfsglobal.com/{r['portal'].strip('/')}/"
+            r = {"login_url": url + "login", "start_url": url + "dashboard", "booking_url": url + "login", **r}
+        routes.append(r)
+    return {**cfg, "monitors": routes}
+
+
+def config_path() -> Path:
+    return ROOT / (os.getenv("VISA_CONFIG") or "config.yaml")
+
+
+def group_of(mon: dict) -> str | None:
+    """Routes of one portal company in one country share an internet connection: a block on one is a
+    warning for all. None for routes without a `country`."""
+    return f"{mon['provider']}:{mon['country']}" if mon.get("country") else None
+
+
+class Place:
+    """One thing to read on a route's booking form: the route itself, or one of its `inpage.centres`."""
+
+    def __init__(self, mon: dict, label: str = ""):
+        self.mon, self.label = mon, label
+        self.last: SlotResult | None = None
+        self.last_alert_key: str | None = None
+        self.unknown_streak = 0
+        self.off = False               # could not be read several times: left out until a person restarts the route
+
+
+def places_of(mon: dict) -> list[Place]:
+    """`inpage.centres`: names/codes, or {centre: "...", label: "...", category: "..."} to differ from the route."""
+    centres = (mon.get("inpage") or {}).get("centres")
+    if not centres:
+        return [Place(mon)]
+    out = []
+    for c in centres:
+        own = dict(c) if isinstance(c, dict) else {"centre": c}
+        label = str(own.pop("label", own["centre"]))
+        page_cfg = {**mon["inpage"], **own, "fresh_only": len(centres) > 1}
+        page_cfg.pop("centres")
+        out.append(Place({**mon, "name": f"{mon['name']} – {label}", "inpage": page_cfg}, label))
+    return out
+
+
+def slot_day(r: SlotResult) -> datetime:
+    """The slot's date for comparing; a wording we cannot read sorts last."""
+    for fmt in ("%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y", "%d %B %Y", "%d %b %Y"):
+        try:
+            return datetime.strptime(r.earliest or "", fmt)
+        except ValueError:
+            continue
+    return datetime.max
+
+
+SUMMARY_ORDER = (BLOCKED, LOGIN_REQUIRED, AVAILABLE, UNKNOWN, NONE)
+
+
+def summary(results: list[SlotResult]) -> SlotResult:
+    """What the route's card shows for a run over several centres: the most important, earliest result."""
+    return min(results, key=lambda r: (SUMMARY_ORDER.index(r.status) if r.status in SUMMARY_ORDER else 9, slot_day(r)))
 
 
 # ---------------------------------------------------------------- alerting logic
+GROUP_STOPS = ("blocked", "wrong_location")    # reasons that stop every route of the same group
+LOCATION_RETRY_S = 600
 def slot_message(mon: dict, r: SlotResult) -> tuple[str, str]:
     when = r.earliest + (f" — times: {', '.join(r.times)}" if r.times else "")
     subject = f"✅ Slot available: {mon['name']}"
@@ -781,9 +980,11 @@ class Monitor:
         self.interval = max(float(mon.get("interval_minutes", 15)), floor) * 60
         self.halted = False            # set on a block: no more checks until a person restarts the monitor
         self.next_run = 0.0
-        self.last_alert_key: str | None = None
+        self.halt_reason = ""          # why: blocked | wrong_location | rejected | unreadable | …
+        self.halt_detail = ""
+        self.places = places_of(mon)
+        self.retry_s = 0.0             # > 0: the run could not begin; try again this soon
         self.login_alerted = False
-        self.unknown_streak = 0
         self.last: SlotResult | None = None
         self.last_shot: Path | None = None
         self.last_ts: datetime | None = None
@@ -809,9 +1010,10 @@ class Monitor:
         self.submit_ts = 0.0
         self.error_logged = False
 
-    def _check(self) -> SlotResult:
-        r, shot = check(self.page, self.mon)
-        store.record(self.mon["name"], r, shot, self.note)
+    def _check(self, place: Place) -> SlotResult:
+        r, shot = check(self.page, place.mon)
+        store.record(place.mon["name"], r, shot, self.note)
+        place.last = r
         self.last, self.last_shot, self.last_ts = r, shot or self.last_shot, datetime.now()
         return r
 
@@ -854,6 +1056,8 @@ class Monitor:
         apart, counted from the login; the next login comes one interval after the last cycle began.
         A run that would begin a new cycle outside the active hours moves to their start."""
         delay = self.interval
+        if self.retry_s and not self.halted:
+            return self.retry_s
         if self.checks_per_login > 1 and not self.halted:
             if self.further_look_due():
                 return max(30.0, self.login_ts + self.login_checks * self.recheck_s - time.time())
@@ -861,10 +1065,10 @@ class Monitor:
                 delay = max(60.0, self.cycle_start + self.interval - time.time())
         return delay + self.quiet_wait(time.time() + delay)
 
-    def _report(self, r: SlotResult) -> None:
+    def _report(self, r: SlotResult, mon: dict | None = None) -> None:
         """Routes with report_every_check: mail what this check found, whether there is a slot or not."""
         if self.mon.get("report_every_check"):
-            subject, body = report_message(self.mon, r, self.note)
+            subject, body = report_message(mon or self.mon, r, self.note)
             notify.send(subject, body, self.last_shot if r.status == AVAILABLE else None)
 
     def _ensure_login(self, force: bool = False, reuse_only: bool = False) -> bool:
@@ -901,19 +1105,43 @@ class Monitor:
         self.log(f"[{name}] login_failed — {how[:200]}")
         reason = how.split(":", 1)[0]
         if reason in autologin.HALTING or reason in ("no_login", "no_mailbox"):
-            self._halt(f"⛔ Automatic login stopped: {name}", f"The automatic login failed ({how})")
+            self._halt(f"⛔ Automatic login stopped: {name}", f"The automatic login failed ({how})", reason)
         elif self.login_failures >= MAX_LOGIN_FAILURES:
             self._halt(f"⛔ Automatic login stopped: {name}",
-                       f"The automatic login failed {self.login_failures} times in a row (last: {how})")
+                       f"The automatic login failed {self.login_failures} times in a row (last: {how})", reason)
         else:
             self.log(f"[{name}] will try once more at the next scheduled check")
         return False
 
-    def _halt(self, subject: str, detail: str) -> None:
-        self.halted = True
+    def _halt(self, subject: str, detail: str, reason: str) -> None:
+        self.halted, self.halt_reason, self.halt_detail = True, reason, detail[:300]
         self.log(f"[{self.mon['name']}] HALTED: {detail[:160]} — no more checks until restarted")
+        others = ("\nThe other routes of this portal in this country are stopped too."
+                  if reason in GROUP_STOPS and group_of(self.mon) else "")
         notify.send(subject, f"{detail[:300]}\n\nThe monitor has stopped checking this route and will not "
-                             f"retry by itself. Look at the browser window, then restart it.", operator_only=True)
+                             f"retry by itself. Look at the browser window, then restart it.{others}", operator_only=True)
+
+    def _location_ok(self) -> bool:
+        """Routes with a `country`: no login unless this machine's connection is seen in that country."""
+        want = str(self.mon.get("country") or "").upper()
+        self.retry_s = 0.0
+        if not want:
+            return True
+        seen = location.country()
+        if seen == want:
+            return True
+        name = self.mon["name"]
+        if seen is None:
+            detail = "this machine's location could not be checked (no internet?); nothing was opened"
+            self.retry_s = LOCATION_RETRY_S
+            self.log(f"[{name}] {detail} — trying again in {LOCATION_RETRY_S // 60} min")
+        else:
+            detail = f"wrong location: this machine is seen in {seen}, the route needs {want}; nothing was opened"
+        self.last, self.last_ts = SlotResult(LOGIN_FAILED, detail=detail), datetime.now()
+        store.record(name, self.last, None, "location check")
+        if seen is not None:
+            self._halt(f"⛔ Wrong location: {name}", detail, "wrong_location")
+        return False
 
     def tick(self) -> None:
         name = self.mon["name"]
@@ -925,32 +1153,53 @@ class Monitor:
         again = bool(auto and self.further_look_due())
         if not again:
             self.cycle_start, self.login_checks = time.time(), 0
+            if not self._location_ok():
+                return
+        if auto:
+            self.page.bring_to_front()  # a browser slows down tabs in the background; the routes share one window
         if auto and not self._ensure_login(reuse_only=again):
             self.login_checks = self.checks_per_login if again else 0
             return
-        r = self._check()
-        self.login_checks += 1
-        # An older login that the portal ended, or whose page is covered by its session reminder,
-        # cannot be read. Once per run: log in afresh and read again.
-        stuck = r.status == UNKNOWN and r.detail.startswith(("error", "timeout"))
-        if again and (r.status == LOGIN_REQUIRED or stuck):
-            self.log(f"[{name}] {r.status} on the further look ({r.detail[:80]}) — the login ended early; "
-                     f"next login at the scheduled time")
-            self.login_checks = self.checks_per_login  # login_ts stays: by the next cycle it is too old to reuse
-            self._report(r)
-            return
-        if auto and not self.fresh_login and (r.status == LOGIN_REQUIRED or stuck):
-            self.log(f"[{name}] {r.status} on the older login ({r.detail[:80]}) — starting over with a fresh login")
-            if not self._ensure_login(force=True):
-                return
-            r = self._check()
-        extra = f" — {r.detail[:120]}" if r.status == UNKNOWN and r.detail.startswith(("error", "timeout")) else ""
+        results: list[SlotResult] = []
+        for place in [p for p in self.places if not p.off]:
+            r = self._check(place)
+            stuck = r.status == UNKNOWN and r.detail.startswith(("error", "timeout"))
+            if not results:  # the first read shows whether the login still works
+                self.login_checks += 1
+                # An older login that the portal ended, or whose page is covered by its session reminder,
+                # cannot be read. Once per run: log in afresh and read again.
+                if again and (r.status == LOGIN_REQUIRED or stuck):
+                    self.log(f"[{name}] {r.status} on the further look ({r.detail[:80]}) — the login ended early; "
+                             f"next login at the scheduled time")
+                    self.login_checks = self.checks_per_login  # login_ts stays: by the next cycle it is too old to reuse
+                    self._report(r, place.mon)
+                    return
+                if auto and not self.fresh_login and (r.status == LOGIN_REQUIRED or stuck):
+                    self.log(f"[{name}] {r.status} on the older login ({r.detail[:80]}) — starting over with a fresh login")
+                    if not self._ensure_login(force=True):
+                        return
+                    r = self._check(place)
+            elif auto and r.status == LOGIN_REQUIRED:
+                self.log(f"[{place.mon['name']}] the login ended before this centre was read; next login at the scheduled time")
+                self.login_checks = self.checks_per_login
+                break
+            results.append(r)
+            self._handle(place, r)
+            if self.halted or r.status == LOGIN_REQUIRED:
+                break
+        if results:
+            self.last = summary(results)
+
+    def _handle(self, place: Place, r: SlotResult) -> None:
+        """One read is in: log it, tell whom it concerns, confirm a slot before alerting."""
+        name = place.mon["name"]
+        extra = f" — {r.detail[:200]}" if r.status == UNKNOWN and r.detail.startswith(("error", "timeout", "setting")) else ""
         self.log(f"[{name}] {r.status} {r.earliest or ''} {' '.join(r.times)}".rstrip() + extra)
-        if not (r.status == AVAILABLE and r.key() != self.last_alert_key):
-            self._report(r)  # a slot seen for the first time is told by its alert below, after the confirmation
+        if not (r.status == AVAILABLE and r.key() != place.last_alert_key):
+            self._report(r, place.mon)  # a slot seen for the first time is told by its alert below, after the confirmation
 
         if r.status == BLOCKED:
-            self._halt(f"⛔ Portal blocked us: {name}", f"The portal says: {r.detail}")
+            self._halt(f"⛔ Portal blocked us: {name}", f"The portal says: {r.detail}", "blocked")
             return
 
         if r.status == LOGIN_REQUIRED:
@@ -962,43 +1211,47 @@ class Monitor:
         self.login_alerted = False
 
         if r.status == UNKNOWN:
-            self.unknown_streak += 1
-            if self.unknown_streak == UNKNOWN_ALERT_AFTER:
+            place.unknown_streak += 1
+            if place.unknown_streak == UNKNOWN_ALERT_AFTER:
                 notify.send(f"⚠️ Check failing: {name}",
-                            f"Page not recognised {UNKNOWN_ALERT_AFTER} times in a row.\n{r.detail[:300]}",
+                            f"Page not recognised {UNKNOWN_ALERT_AFTER} times in a row.\n{r.detail[:600]}",
                             self.last_shot, operator_only=True)
                 if self.mon.get("inpage"):  # do not keep clicking in a page we no longer understand
-                    self._halt(f"⛔ Stopped: {name}", f"Page not recognised {UNKNOWN_ALERT_AFTER} times: {r.detail}")
+                    place.off = True
+                    if all(p.off for p in self.places):
+                        self._halt(f"⛔ Stopped: {name}", f"Page not recognised {UNKNOWN_ALERT_AFTER} times: {r.detail}",
+                                   "unreadable")
+                    else:
+                        self.log(f"[{name}] left out from now on; the route's other centres go on")
             return
-        self.unknown_streak = 0
+        place.unknown_streak = 0
 
         if r.status == NONE:
-            self.last_alert_key = None
+            place.last_alert_key = None
             return
 
         # AVAILABLE: confirm with a second check before alerting (stops fake alerts)
-        if r.key() == self.last_alert_key:
+        if r.key() == place.last_alert_key:
             return
         self.log(f"[{name}] slot seen ({r.earliest}) — re-checking in {CONFIRM_DELAY_S}s before alerting")
         time.sleep(CONFIRM_DELAY_S)
         if self.mon.get("inpage"):  # confirm by re-reading the message; a second re-pick would double the requests
-            r2, _ = check_inpage(self.page, self.mon, repick=False)
+            r2, _ = check_inpage(self.page, place.mon, repick=False)
         else:
-            r2 = self._check()
+            r2 = self._check(place)
         if r2.status != AVAILABLE:
             self.log(f"[{name}] not confirmed on re-check ({r2.status}); no alert sent")
-            self._report(r2)
+            self._report(r2, place.mon)
             return
-        subject, body = slot_message(self.mon, r2)
+        subject, body = slot_message(place.mon, r2)
         sent = notify.send(subject, body, self.last_shot)
-        self.last_alert_key, self.last_alert_ts = r2.key(), datetime.now()
+        place.last_alert_key, self.last_alert_ts = r2.key(), datetime.now()
         if sent == 0:
             self.log(f"[{name}] slot confirmed ({r2.earliest}) — no alert recipients are set up, so nobody was told")
         else:
             self.log(f"[{name}] ALERT SENT: next slot {r2.earliest} {' '.join(r2.times)}".rstrip())
 
 
-# ---------------------------------------------------------------- entry point
 def open_pages(pw, monitors: list[dict]) -> dict[str, Page]:
     contexts: dict[str, BrowserContext] = {}
     pages: dict[str, Page] = {}
@@ -1024,7 +1277,7 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):  # Windows consoles: never crash on ✅ / → in log lines
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default=str(ROOT / "config.yaml"))
+    ap.add_argument("--config", default=str(config_path()))
     ap.add_argument("--inspect", metavar="NAME")
     ap.add_argument("--test-alert", action="store_true")
     ap.add_argument("--manual-login", action="store_true",
@@ -1042,7 +1295,7 @@ def main() -> None:
         notify.send("🔔 Test alert", "Visa monitor alerts are working.")
         return
 
-    monitors = [m for m in yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))["monitors"] if m.get("enabled", True)]
+    monitors = [m for m in load_config(args.config)["monitors"] if m.get("enabled", True)]
     if args.inspect:  # exact name, or words that together pick one route (e.g. --inspect "bls pakistan"):
         # the names contain – and →, which are awkward to type in a Windows terminal
         exact = [m for m in monitors if m["name"] == args.inspect]
@@ -1050,7 +1303,7 @@ def main() -> None:
         monitors = exact or [m for m in monitors if all(w in m["name"].lower() for w in words)]
         if len(monitors) != 1:
             raise SystemExit(f"--inspect {args.inspect!r} matches {len(monitors)} routes; use one of: "
-                             + ", ".join(repr(m["name"]) for m in yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))["monitors"]))
+                             + ", ".join(repr(m["name"]) for m in load_config(args.config)["monitors"]))
 
     with sync_playwright() as pw:
         pages = open_pages(pw, monitors)
@@ -1061,7 +1314,8 @@ def main() -> None:
             TRACE = True
             page.on("framenavigated", lambda f: f == page.main_frame and print(
                 f"    {datetime.now():%H:%M:%S} page -> {f.url[:110]}", flush=True))
-            r, shot = check(page, mon)
+            place = places_of(mon)[0]  # the first centre; the dashboard reads them all
+            r, shot = check(page, place.mon)
             DEBUG.mkdir(exist_ok=True)
             (DEBUG / "page.txt").write_text(page.inner_text("body"), encoding="utf-8")
             (DEBUG / "page.html").write_text(page.content(), encoding="utf-8")
@@ -1079,6 +1333,9 @@ def main() -> None:
                 if now >= m.next_run and not m.hold_for_quiet_hours():
                     m.tick()
                     m.next_run = time.time() + m.next_delay()
+                    if m.halted and m.halt_reason in GROUP_STOPS and group_of(m.mon):
+                        for other in mons:
+                            other.halted = other.halted or group_of(other.mon) == group_of(m.mon)
             time.sleep(5)
 
 
